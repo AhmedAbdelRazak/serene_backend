@@ -13,7 +13,7 @@ const moment = require("moment");
 const { Client, Environment } = require("square");
 const crypto = require("crypto");
 const { trackConfirmedPurchase } = require("../services/purchaseTracking");
-const { normalizeTrackingContext } = require("../services/trackingPayloads");
+const { getRequestTrackingContext } = require("../services/trackingPayloads");
 
 const {
 	formatOrderEmail,
@@ -860,7 +860,7 @@ const processSquarePayment = async (
 	}
 };
 
-function trackSquarePurchase(order, result, tracking, userAgent) {
+function trackSquarePurchase(order, result, req, tracking) {
 	const payment = result?.payment;
 	if (order.orderSource !== "Website" || payment?.status !== "COMPLETED") return;
 	const savedOrder = {
@@ -877,7 +877,7 @@ function trackSquarePurchase(order, result, tracking, userAgent) {
 		currency: payment.amountMoney?.currency,
 		live: process.env.NODE_ENV === "production",
 		timestamp: Date.parse(payment.updatedAt || payment.createdAt || ""),
-	}, normalizeTrackingContext(tracking, userAgent));
+	}, getRequestTrackingContext(req, tracking));
 }
 
 // ========================================================
@@ -1380,7 +1380,7 @@ exports.create = async (req, res) => {
 		// 5) Save payment details now that we’re successful
 		order.paymentDetails = paymentResult;
 		await order.save();
-		trackSquarePurchase(order, paymentResult, tracking, req.get("user-agent"));
+		trackSquarePurchase(order, paymentResult, req, tracking);
 
 		// 6) Create / post order to Printify
 		try {
@@ -1676,7 +1676,7 @@ exports.processOrderPayment = async (req, res) => {
 		order.paymentStatus = "Paid Via Link";
 		order.paymentDetails = paymentResult;
 		await order.save();
-		trackSquarePurchase(order, paymentResult, tracking, req.get("user-agent"));
+		trackSquarePurchase(order, paymentResult, req, tracking);
 
 		// Convert BigInt values to strings before emitting the event
 		const sanitizedOrder = convertBigIntToString(order.toObject());

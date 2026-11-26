@@ -41,7 +41,7 @@ const {
 } = require("./HelperFunctions");
 const { Order } = require("../models/order");
 const { trackConfirmedPurchase } = require("../services/purchaseTracking");
-const { normalizeTrackingContext } = require("../services/trackingPayloads");
+const { getRequestTrackingContext } = require("../services/trackingPayloads");
 
 /* ───────────────────────── 3. Validation schema ─────────────────────────── */
 const orderSchema = Joi.object({
@@ -291,7 +291,7 @@ exports.captureOrder = async (req, res) => {
 		currency: capture.amount?.currency_code,
 		live: IS_PROD,
 		timestamp: Date.parse(capture.create_time || capture.update_time || ""),
-	}, normalizeTrackingContext(tracking, req.get("user-agent"))) : null;
+	}, getRequestTrackingContext(req, tracking)) : null;
 	res.json({
 		success: true,
 		order: convertBigIntToString(order.toObject()),

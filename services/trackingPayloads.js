@@ -31,9 +31,9 @@ function normalizeCookie(value) {
 	return typeof value === "string" && FACEBOOK_COOKIE.test(value) ? value : "";
 }
 
-function normalizeTrackingContext(value = {}, userAgent) {
+function normalizeTrackingContext(value = {}, userAgent, globalPrivacyControl = false) {
 	const context = value && typeof value === "object" ? value : {};
-	const adsConsent = context.adsConsent === true;
+	const adsConsent = context.adsConsent === true && !globalPrivacyControl;
 	const analyticsConsent = context.analyticsConsent === true;
 	const gaClientId = boundedString(context.gaClientId, 48);
 	const gaSessionId = /^\d{1,15}$/.test(String(context.gaSessionId || "")) ? Number(context.gaSessionId) : 0;
@@ -47,6 +47,11 @@ function normalizeTrackingContext(value = {}, userAgent) {
 		...(analyticsConsent && gaSessionId > 0 && { gaSessionId }),
 		...((adsConsent || analyticsConsent) && { eventSourceUrl: normalizeSourceUrl(context.eventSourceUrl, `${STORE_URL}/cart`) }),
 	};
+}
+
+function getRequestTrackingContext(req, context) {
+	const globalPrivacyControl = String(req.get("sec-gpc") || "").split(",").some((value) => value.trim() === "1");
+	return normalizeTrackingContext(context, req.get("user-agent"), globalPrivacyControl);
 }
 
 function verifyRelaySignature({ timestamp, signature, body, secret, now = Date.now() }) {
@@ -189,6 +194,6 @@ async function sendGaPurchase(purchase, context, timestamp, settings, transport 
 }
 
 module.exports = {
-	buildMetaEvent, getGaSettings, getMetaSettings, normalizeAmount, normalizeTrackingContext,
+	buildMetaEvent, getGaSettings, getMetaSettings, getRequestTrackingContext, normalizeAmount, normalizeTrackingContext,
 	sendGaPurchase, sendMetaEvent, verifyRelaySignature,
 };

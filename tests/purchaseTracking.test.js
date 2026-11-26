@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
+const { execFileSync } = require("node:child_process");
+const path = require("node:path");
 const { test } = require("node:test");
 const { triggerFacebookConversionAPI } = require("../controllers/facebookpixel");
 const Product = require("../models/product");
@@ -7,7 +9,7 @@ const PurchaseConversion = require("../models/purchaseConversion");
 const { buildScopedFeedIdentifier, getCatalogItemId } = require("../services/purchaseCatalog");
 const { buildConfirmedPurchase, trackConfirmedPurchase } = require("../services/purchaseTracking");
 const {
-	buildMetaEvent, getGaSettings, getMetaSettings, normalizeTrackingContext,
+	buildMetaEvent, getGaSettings, getMetaSettings, getRequestTrackingContext, normalizeTrackingContext,
 	sendGaPurchase, sendMetaEvent, verifyRelaySignature,
 } = require("../services/trackingPayloads");
 
@@ -108,6 +110,45 @@ test("purchase telemetry uses the settled provider amount and is stable across d
 	assert.equal(buildConfirmedPurchase({ ...order, paymentStatus: "Pending" }, payment), null);
 	assert.equal(buildConfirmedPurchase(order, { ...payment, live: false }), null);
 	assert.deepEqual(normalizeTrackingContext({ gaClientId: "42.72", fbp: "fb.1.1795718000000.123456789" }), { adsConsent: false, analyticsConsent: false });
+});
+
+test("Global Privacy Control suppresses checkout ads signals while retaining consented analytics", () => {
+	const request = { get: (key) => ({ "sec-gpc": "1", "user-agent": "Fixture browser" }[key]) };
+	const metadata = {
+		analyticsConsent: true, adsConsent: true, gaClientId: "42.72", gaSessionId: 1795718000,
+		fbp: "fb.1.1795718000000.123456789", fbc: "fb.1.1795718000000.sample",
+	};
+	assert.deepEqual(getRequestTrackingContext(request, metadata), {
+		analyticsConsent: true, adsConsent: false, gaClientId: "42.72", gaSessionId: 1795718000,
+		eventSourceUrl: "https://serenejannat.com/cart",
+	});
+});
+
+test("loading the purchase service alone does not register a conversion receipts model", () => {
+	execFileSync(process.execPath, ["-e", `
+		const assert = require("node:assert/strict");
+		require("./services/purchaseTracking");
+		assert.equal(require.cache[require.resolve("./models/purchaseConversion")], undefined);
+	`], { cwd: path.resolve(__dirname, ".."), timeout: 2_000 });
+});
+
+test("a stalled catalog query cannot postpone a verified payment response", { timeout: 2_000 }, async (t) => {
+	let rejectCatalog;
+	const stuckQuery = {
+		select() { return this; }, maxTimeMS() { return this; },
+		lean() { return new Promise((resolve, reject) => { rejectCatalog = reject; }); },
+	};
+	t.mock.method(Product, "find", () => stuckQuery);
+	const started = performance.now();
+	const purchase = await trackConfirmedPurchase({
+		_id: "25a4bad81b0ec259c972dc31", paymentStatus: "Paid",
+		productsNoVariable: [{ productId: "680a7bc8f0b2fd0437cfdbc8", ordered_quantity: 1 }],
+		tracking: { analyticsConsent: true },
+	}, { provider: "paypal", id: "CAP-SLOW-CATALOG", live: true, currency: "USD", amount: 12.5 });
+	assert.ok(performance.now() - started < 1_500);
+	assert.equal(purchase.value, 12.5);
+	assert.deepEqual(purchase.items, []);
+	rejectCatalog(new Error("late lookup failure"));
 });
 
 test("purchase products use exact Meta catalog identifiers for POD and stocked variants", () => {

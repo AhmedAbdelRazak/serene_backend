@@ -23,7 +23,7 @@ const {
 } = require("./HelperFunctions");
 const { Order } = require("../models/order");
 const { trackConfirmedPurchase } = require("../services/purchaseTracking");
-const { normalizeTrackingContext } = require("../services/trackingPayloads");
+const { getRequestTrackingContext } = require("../services/trackingPayloads");
 
 /* ─────────────────────  2. Joi schema for basic safety  ─────────────────── */
 const orderSchema = Joi.object({
@@ -92,7 +92,7 @@ exports.createCheckoutSession = async (req, res) => {
 
 	let order = await Order.create({
 		...orderData,
-		tracking: normalizeTrackingContext(orderData.tracking, req.get("user-agent")),
+		tracking: getRequestTrackingContext(req, orderData.tracking),
 		invoiceNumber,
 		status: "Awaiting Payment",
 		paymentStatus: "Pending",
