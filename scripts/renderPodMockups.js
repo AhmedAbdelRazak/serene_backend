@@ -133,14 +133,17 @@ async function verifySource(api, shopId, job, cache) {
 		cache.set(providerKey, await api("GET", `/catalog/blueprints/${source.blueprint_id}/print_providers/${source.print_provider_id}/variants.json`));
 	}
 	const catalogVariant = cache.get(providerKey)?.variants?.find((entry) => Number(entry.id) === job.variantId);
-	const printFrame = catalogVariant?.placeholders?.find((part) => part.position === job.position);
+	const printFrames = (catalogVariant?.placeholders || []).filter((part) =>
+		typeof part.position === "string" && positiveId(part.width) && positiveId(part.height)
+	).map(({ position, width, height }) => ({ position, width, height }));
+	const printFrame = printFrames.find((part) => part.position === job.position);
 	requireCondition(positiveId(printFrame?.width) && positiveId(printFrame?.height), `No matching provider print area for ${job.key}.`);
 	if (job.artwork) {
 		const ratio = (job.artwork.width / job.artwork.height) / (printFrame.width / printFrame.height);
 		requireCondition(Math.abs(ratio - 1) <= 0.025, `Artwork must use the ${printFrame.width} × ${printFrame.height} provider frame for ${job.key}.`);
 	}
 	return { blueprintId: Number(source.blueprint_id), providerId: Number(source.print_provider_id), variantPrice: Number(variant.price),
-		variantTitle: variant.title, printWidth: printFrame.width, printHeight: printFrame.height };
+		variantTitle: variant.title, printWidth: printFrame.width, printHeight: printFrame.height, printFrames };
 }
 
 function isOwnedDraft(draft, entry, shopId) {
@@ -305,7 +308,14 @@ async function run({ manifest, output, mode = "dry-run", transport = fetch, slee
 	await assertShop(api, plan.shopId);
 	const cache = new Map();
 	const verified = [];
-	for (const job of plan.jobs) verified.push(await verifySource(api, plan.shopId, job, cache));
+	for (const job of plan.jobs) {
+		try {
+			verified.push(await verifySource(api, plan.shopId, job, cache));
+		} catch (error) {
+			if (mode !== "inspect" || /HTTP (401|402|403|429)\b/.test(error.message)) throw error;
+			verified.push({ error: error.message });
+		}
+	}
 	if (mode === "inspect") return { mode, jobs: plan.jobs.map(({ key }, index) => ({ key, ...verified[index] })) };
 
 	requireCondition(target, "Generation needs an empty --output directory.");
