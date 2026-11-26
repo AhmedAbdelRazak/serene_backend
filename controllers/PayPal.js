@@ -40,6 +40,8 @@ const {
 	convertBigIntToString,
 } = require("./HelperFunctions");
 const { Order } = require("../models/order");
+const { trackConfirmedPurchase } = require("../services/purchaseTracking");
+const { normalizeTrackingContext } = require("../services/trackingPayloads");
 
 /* ───────────────────────── 3. Validation schema ─────────────────────────── */
 const orderSchema = Joi.object({
@@ -266,8 +268,9 @@ exports.captureOrder = async (req, res) => {
 	/* ── Stock, DB, fulfilment ─────────────────────────────────────── */
 	await updateStock(orderData);
 
+	const { tracking, ...orderWithoutTracking } = orderData;
 	const order = await Order.create({
-		...orderData,
+		...orderWithoutTracking,
 		invoiceNumber: provisionalInvoice,
 		paypalOrderId,
 		status: "In Process",
@@ -281,7 +284,19 @@ exports.captureOrder = async (req, res) => {
 				: "PayPal‑Wallet",
 	});
 
-	res.json({ success: true, order: convertBigIntToString(order.toObject()) });
+	const trackingPurchase = result.id === paypalOrderId ? await trackConfirmedPurchase(order, {
+		provider: "paypal",
+		id: capture.id,
+		amount: capture.amount?.value,
+		currency: capture.amount?.currency_code,
+		live: IS_PROD,
+		timestamp: Date.parse(capture.create_time || capture.update_time || ""),
+	}, normalizeTrackingContext(tracking, req.get("user-agent"))) : null;
+	res.json({
+		success: true,
+		order: convertBigIntToString(order.toObject()),
+		...(trackingPurchase && { trackingPurchase }),
+	});
 
 	postPaymentFulfilment(order).catch(console.error);
 };

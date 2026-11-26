@@ -22,6 +22,8 @@ const {
 	convertBigIntToString,
 } = require("./HelperFunctions");
 const { Order } = require("../models/order");
+const { trackConfirmedPurchase } = require("../services/purchaseTracking");
+const { normalizeTrackingContext } = require("../services/trackingPayloads");
 
 /* ─────────────────────  2. Joi schema for basic safety  ─────────────────── */
 const orderSchema = Joi.object({
@@ -90,6 +92,7 @@ exports.createCheckoutSession = async (req, res) => {
 
 	let order = await Order.create({
 		...orderData,
+		tracking: normalizeTrackingContext(orderData.tracking, req.get("user-agent")),
 		invoiceNumber,
 		status: "Awaiting Payment",
 		paymentStatus: "Pending",
@@ -137,11 +140,12 @@ exports.createCheckoutSession = async (req, res) => {
 				expand: ["payment_method", "charges.data.payment_method_details"],
 			});
 
-			await finalisePaidOrder(order, fullPI); // step 5‑→8
+			const trackingPurchase = await finalisePaidOrder(order, fullPI);
 			order = await Order.findById(order._id); // refetch with updates
 			return res.json({
 				success: true,
 				order: convertBigIntToString(order.toObject()),
+				...(trackingPurchase && { trackingPurchase }),
 			});
 		} catch (err) {
 			/* payment failed → delete stub */
@@ -222,7 +226,7 @@ exports.webhook = async (req, res) => {
 		console.log(`▶︎  checkout.session.completed  order=${orderId}`);
 
 		try {
-			const order = await Order.findById(orderId);
+			const order = await Order.findById(orderId).select("+tracking");
 			if (!order) throw new Error("Order stub not found");
 
 			const intent = await stripe.paymentIntents.retrieve(
@@ -232,7 +236,7 @@ exports.webhook = async (req, res) => {
 				}
 			);
 
-			await finalisePaidOrder(order, intent);
+			await finalisePaidOrder(order, intent, event.created * 1000);
 			console.log(`✔︎  Order ${orderId} finalised (invoice ${invoiceN})`);
 		} catch (e) {
 			console.error("🚨  Finalise error:", e);
@@ -311,14 +315,27 @@ function buildLineItems(order) {
 	return arr;
 }
 
-async function finalisePaidOrder(orderDoc, paymentIntent) {
+function trackStripePurchase(orderDoc, paymentIntent, timestamp) {
+	if (paymentIntent?.status !== "succeeded" || paymentIntent.metadata?.order_id !== String(orderDoc._id)) return null;
+	return trackConfirmedPurchase(orderDoc, {
+		provider: "stripe",
+		id: paymentIntent.id,
+		amount: Number(paymentIntent.amount_received) / 100,
+		currency: paymentIntent.currency,
+		live: paymentIntent.livemode,
+		timestamp: timestamp || paymentIntent.created * 1000,
+	});
+}
+
+async function finalisePaidOrder(orderDoc, paymentIntent, timestamp) {
 	/* avoid double‑processing */
-	if (orderDoc.paymentStatus === "Paid") return;
+	if (orderDoc.paymentStatus === "Paid") return trackStripePurchase(orderDoc, paymentIntent, timestamp);
 
 	orderDoc.paymentStatus = "Paid";
 	orderDoc.status = "In Process";
 	orderDoc.paymentDetails = paymentIntent;
 	await orderDoc.save();
+	const trackingPurchase = trackStripePurchase(orderDoc, paymentIntent, timestamp);
 
 	console.log("   → postOrderToPrintify()");
 	await postOrderToPrintify(orderDoc);
@@ -330,4 +347,5 @@ async function finalisePaidOrder(orderDoc, paymentIntent) {
 		console.error("e‑mail err:", e)
 	);
 	sendOrderConfirmationSMS(orderDoc).catch((e) => console.error("SMS err:", e));
+	return trackingPurchase;
 }

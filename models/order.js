@@ -63,6 +63,7 @@ const OrderSchema = new mongoose.Schema(
 			type: Object,
 			default: {},
 		},
+		tracking: { type: mongoose.Schema.Types.Mixed, select: false },
 		paymentProvider: String,
 		paymentEnvironment: String,
 

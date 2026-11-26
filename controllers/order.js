@@ -12,6 +12,8 @@ const path = require("path");
 const moment = require("moment");
 const { Client, Environment } = require("square");
 const crypto = require("crypto");
+const { trackConfirmedPurchase } = require("../services/purchaseTracking");
+const { normalizeTrackingContext } = require("../services/trackingPayloads");
 
 const {
 	formatOrderEmail,
@@ -858,6 +860,26 @@ const processSquarePayment = async (
 	}
 };
 
+function trackSquarePurchase(order, result, tracking, userAgent) {
+	const payment = result?.payment;
+	if (order.orderSource !== "Website" || payment?.status !== "COMPLETED") return;
+	const savedOrder = {
+		_id: order._id,
+		paymentStatus: "Paid",
+		productsNoVariable: order.productsNoVariable,
+		chosenProductQtyWithVariables: order.chosenProductQtyWithVariables,
+		customerDetails: order.customerDetails,
+	};
+	void trackConfirmedPurchase(savedOrder, {
+		provider: "square",
+		id: payment.id,
+		amount: Number(payment.amountMoney?.amount) / 100,
+		currency: payment.amountMoney?.currency,
+		live: process.env.NODE_ENV === "production",
+		timestamp: Date.parse(payment.updatedAt || payment.createdAt || ""),
+	}, normalizeTrackingContext(tracking, userAgent));
+}
+
 // ========================================================
 // =============== MISC HELPER ============================
 const convertBigIntToString = (obj) => {
@@ -1331,8 +1353,9 @@ exports.create = async (req, res) => {
 		const invoiceNumber = await generateUniqueInvoiceNumber();
 
 		// 3) Create local order in DB (without payment details yet)
+		const { tracking, ...orderWithoutTracking } = orderData;
 		const order = new Order({
-			...orderData,
+			...orderWithoutTracking,
 			invoiceNumber,
 		});
 		await order.save();
@@ -1357,6 +1380,7 @@ exports.create = async (req, res) => {
 		// 5) Save payment details now that we’re successful
 		order.paymentDetails = paymentResult;
 		await order.save();
+		trackSquarePurchase(order, paymentResult, tracking, req.get("user-agent"));
 
 		// 6) Create / post order to Printify
 		try {
@@ -1632,7 +1656,7 @@ exports.createPOS = async (req, res) => {
 };
 
 exports.processOrderPayment = async (req, res) => {
-	const { orderId, token, zipCode } = req.body;
+	const { orderId, token, zipCode, tracking } = req.body;
 
 	try {
 		const order = await Order.findById(orderId).exec();
@@ -1652,6 +1676,7 @@ exports.processOrderPayment = async (req, res) => {
 		order.paymentStatus = "Paid Via Link";
 		order.paymentDetails = paymentResult;
 		await order.save();
+		trackSquarePurchase(order, paymentResult, tracking, req.get("user-agent"));
 
 		// Convert BigInt values to strings before emitting the event
 		const sanitizedOrder = convertBigIntToString(order.toObject());
