@@ -8,6 +8,10 @@ const Colors = require("../models/colors");
 const { Order } = require("../models/order");
 const cloudinary = require("cloudinary").v2;
 const path = require("path");
+const { createPodPreviewDraftRegistry, normalizePreviewShopId } = require("../services/podPreviewDrafts");
+
+const storefrontPreviewDrafts = createPodPreviewDraftRegistry();
+const STOREFRONT_PREVIEW_REQUEST_TIMEOUT = 10_000;
 
 // Configure Cloudinary
 cloudinary.config({
@@ -6167,14 +6171,34 @@ exports.createCustomPrintifyOrder = async (req, res) => {
 };
 
 exports.previewCustomPrintifyDesign = async (req, res) => {
+	const reservation = storefrontPreviewDrafts.reserve();
+	if (!reservation) return res.status(503).json({ error: "Printify previews are busy. Please try again shortly." });
+
 	let previewProductId = null;
 	let printifyToken = null;
 	let previewShopId = null;
 	let shouldCleanupPreviewProduct = true;
+	let disconnected = false;
 	const debugId = `preview-${Date.now()}-${Math.random()
 		.toString(36)
 		.slice(2, 8)}`;
 	const startedAt = Date.now();
+	const draftDescription = `Temporary Serene Jannat preview ${crypto.randomBytes(16).toString("hex")}`;
+	const cleanupKnownPreview = async () => {
+		if (!previewProductId) return;
+		try {
+			await storefrontPreviewDrafts.cleanup(previewProductId, previewShopId);
+		} catch {
+			console.warn(`[${debugId}] Printify preview cleanup deferred until expiry.`);
+		}
+	};
+	const onDisconnect = () => {
+		if (res.writableFinished) return;
+		disconnected = true;
+		void cleanupKnownPreview();
+	};
+	res.once("close", onDisconnect);
+	res.once("finish", () => res.off("close", onDisconnect));
 	try {
 		const safeHost = (urlValue) => {
 			try {
@@ -6253,16 +6277,18 @@ exports.previewCustomPrintifyDesign = async (req, res) => {
 		const shopsResp = await axios.get(
 			"https://api.printify.com/v1/shops.json",
 			{
+				timeout: STOREFRONT_PREVIEW_REQUEST_TIMEOUT,
 				headers: {
 					Authorization: `Bearer ${printifyToken}`,
 					"User-Agent": "NodeJS-App",
 				},
 			},
 		);
-		if (!shopsResp.data?.length) {
+		if (disconnected) return;
+		const shopId = shopsResp.data?.[0]?.id;
+		if (!normalizePreviewShopId(shopId)) {
 			return res.status(404).json({ error: "No Printify shop found." });
 		}
-		const shopId = shopsResp.data[0].id;
 		previewShopId = shopId;
 		const normalizedVariantId = Number(variant_id) || variant_id;
 		console.log(`[${debugId}] Shop resolved`, {
@@ -6284,6 +6310,7 @@ exports.previewCustomPrintifyDesign = async (req, res) => {
 				url: previewDesignUrl,
 			},
 			{
+				timeout: STOREFRONT_PREVIEW_REQUEST_TIMEOUT,
 				headers: {
 					Authorization: `Bearer ${printifyToken}`,
 					"Content-Type": "application/json",
@@ -6291,6 +6318,7 @@ exports.previewCustomPrintifyDesign = async (req, res) => {
 				},
 			},
 		);
+		if (disconnected) return;
 		const uploadedImageId = uploadResp?.data?.id;
 		console.log(`[${debugId}] Printify upload response`, {
 			hasUploadId: Boolean(uploadedImageId),
@@ -6443,7 +6471,7 @@ exports.previewCustomPrintifyDesign = async (req, res) => {
 
 		const createPayload = {
 			title: `Preview - ${title || "Custom Design"}`,
-			description: "Temporary preview product",
+			description: draftDescription,
 			blueprint_id,
 			print_provider_id,
 			variants: [
@@ -6474,6 +6502,7 @@ exports.previewCustomPrintifyDesign = async (req, res) => {
 			`https://api.printify.com/v1/shops/${shopId}/products.json`,
 			createPayload,
 			{
+				timeout: STOREFRONT_PREVIEW_REQUEST_TIMEOUT,
 				headers: {
 					Authorization: `Bearer ${printifyToken}`,
 					"Content-Type": "application/json",
@@ -6485,11 +6514,12 @@ exports.previewCustomPrintifyDesign = async (req, res) => {
 		console.log(`[${debugId}] Temporary product created`, {
 			previewProductId: previewProductId || null,
 		});
-		if (!previewProductId) {
+		if (!storefrontPreviewDrafts.register(reservation, { id: previewProductId, shopId, description: draftDescription, token: printifyToken })) {
 			return res.status(502).json({
 				error: "Printify preview product creation failed.",
 			});
 		}
+		if (disconnected) return;
 
 		let previewImages = [];
 		const previewTitle = String(title || "").toLowerCase();
@@ -6561,6 +6591,9 @@ exports.previewCustomPrintifyDesign = async (req, res) => {
 		}
 		const previewPollAttempts = previewImages.length ? 8 : 12;
 		for (let attempt = 0; attempt < previewPollAttempts; attempt++) {
+			if (disconnected) return;
+			const timeRemaining = 40_000 - (Date.now() - startedAt);
+			if (timeRemaining <= 0) break;
 			console.log(`[${debugId}] Polling preview images`, {
 				attempt: attempt + 1,
 				maxAttempts: previewPollAttempts,
@@ -6569,12 +6602,14 @@ exports.previewCustomPrintifyDesign = async (req, res) => {
 			const previewProductResp = await axios.get(
 				`https://api.printify.com/v1/shops/${shopId}/products/${previewProductId}.json`,
 				{
+					timeout: Math.min(STOREFRONT_PREVIEW_REQUEST_TIMEOUT, timeRemaining),
 					headers: {
 						Authorization: `Bearer ${printifyToken}`,
 						"User-Agent": "NodeJS-App",
 					},
 				},
 			);
+			if (disconnected) return;
 			const allImages = Array.isArray(previewProductResp?.data?.images)
 				? previewProductResp.data.images
 				: [];
@@ -6611,11 +6646,12 @@ exports.previewCustomPrintifyDesign = async (req, res) => {
 		};
 		if (!hasPreviewImages) {
 			responsePayload.warning =
-				"Printify mockup images were not ready; temporary preview product was cleaned up.";
+				"Printify mockup images were not ready.";
 		}
 
 		return res.json(responsePayload);
 	} catch (error) {
+		if (disconnected) return;
 		console.error(`[${debugId}] Error generating Printify preview:`, {
 			status: error?.response?.status || null,
 			data: error?.response?.data || null,
@@ -6633,79 +6669,27 @@ exports.previewCustomPrintifyDesign = async (req, res) => {
 			error: "Failed to generate preview on Printify.",
 		});
 	} finally {
-		if (shouldCleanupPreviewProduct && previewProductId && printifyToken) {
-			try {
-				console.log(`[${debugId}] Cleanup start`, {
-					previewProductId,
-					previewShopId,
-				});
-				const cleanupResult = await deletePreviewProductById({
-					previewProductId,
-					shopIdHint: previewShopId,
-					printifyToken,
-					debugId,
-				});
-				console.log(`[${debugId}] Cleanup result`, cleanupResult);
-			} catch (cleanupError) {
-				console.warn(`[${debugId}] Preview cleanup warning:`, {
-					status: cleanupError?.response?.status || null,
-					data: cleanupError?.response?.data || null,
-					message: cleanupError?.message,
-					previewProductId,
-				});
-			}
-		} else {
-			console.log(`[${debugId}] Cleanup skipped`, {
-				shouldCleanupPreviewProduct,
-				hasPreviewProductId: Boolean(previewProductId),
-				hasPrintifyToken: Boolean(printifyToken),
-				durationMs: Date.now() - startedAt,
-			});
-		}
+		storefrontPreviewDrafts.release(reservation);
+		if (shouldCleanupPreviewProduct || disconnected) await cleanupKnownPreview();
 	}
 };
 
 exports.deletePreviewCustomPrintifyDesign = async (req, res) => {
-	const debugId = `preview-delete-${Date.now()}-${Math.random()
-		.toString(36)
-		.slice(2, 8)}`;
 	try {
 		const { previewProductId } = req.params;
-		const shopIdHint = req.body?.shop_id || req.query?.shop_id || null;
-		if (!previewProductId) {
-			return res.status(400).json({ error: "Missing previewProductId." });
-		}
-
-		const tokenInfo = resolvePrintifyToken();
-		if (!tokenInfo.token) {
-			return res.status(500).json({ error: tokenInfo.error });
-		}
-
-		console.log(`[${debugId}] Delete preview product requested`, {
-			previewProductId,
-			shopIdHint,
-		});
-		const result = await deletePreviewProductById({
-			previewProductId,
-			shopIdHint,
-			printifyToken: tokenInfo.token,
-			debugId,
-		});
-
+		const shopIdHint = req.body?.shop_id ?? req.query?.shop_id;
+		const result = await storefrontPreviewDrafts.cleanup(previewProductId, shopIdHint);
+		if (!result || result.changed) return res.status(404).json({ error: "Printify preview not found." });
 		return res.json({
 			success: true,
 			previewProductId,
 			deleted: Boolean(result.deleted),
-			shopId: result.shopId || shopIdHint || null,
+			shopId: result.shopId,
 			notFound: Boolean(result.notFound),
 		});
 	} catch (error) {
-		console.error(`[${debugId}] Failed deleting preview product`, {
-			status: error?.response?.status || null,
-			data: error?.response?.data || null,
-			message: error?.message,
-		});
-		return res.status(500).json({
+		console.warn("Could not clean up the registered Printify preview draft.");
+		return res.status(502).json({
 			error: "Failed to delete preview product from Printify.",
 		});
 	}
