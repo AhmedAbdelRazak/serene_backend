@@ -105,52 +105,71 @@ process.on("uncaughtException", (error) => {
 
 // ========== CRON JOBS ==========
 
-// Existing Printify sync (every ~59 minutes)
-cron.schedule("*/59 * * * *", async () => {
-	try {
-		console.log("Running scheduled task to fetch Printify orders");
-		await axios.get(`${API_BASE_URL}/api/get-printify-orders`);
-		console.log("Orders Updated From Printify");
-	} catch (error) {
-		console.error(
-			"Error during scheduled Printify task:",
-			error.message || error,
-		);
-	}
-});
+const RUN_SERENE_SCHEDULERS = process.env.RUN_SERENE_SCHEDULERS !== "false";
+const configuredSchedulerTimeout = Number(
+	process.env.SERENE_SCHEDULER_REQUEST_TIMEOUT_MS,
+);
+const SCHEDULER_REQUEST_TIMEOUT_MS =
+	Number.isFinite(configuredSchedulerTimeout) && configuredSchedulerTimeout > 0
+		? configuredSchedulerTimeout
+		: 300000;
 
-// AI marketing campaign audits (every 3 hours)
-// Fires at minute 0 of every 3rd hour (00:00, 03:00, 06:00, ...)
-cron.schedule("0 */3 * * *", async () => {
-	try {
-		console.log("Running scheduled AI marketing campaign audits");
-		await axios.get(`${API_BASE_URL}/api/ai/campaigns/run-due-audits`);
-		console.log("AI marketing audits completed");
-	} catch (error) {
-		console.error(
-			"Error during scheduled AI marketing audit task:",
-			error.message || error,
-		);
-	}
-});
+const withoutOverlap = (jobName, task) => {
+	let running = false;
 
-cron.schedule("* * * * *", async () => {
-	try {
-		const result = await closeInactiveSupportCases({ io });
-		if (result?.closedCount > 0) {
-			console.log(
-				`Closed ${result.closedCount} inactive support case(s) after ${Math.round(
-					result.idleMs / 60000,
-				)} minutes of inactivity`,
+	return async () => {
+		if (running) {
+			console.warn(
+				`[scheduler] Skipping ${jobName}: its previous run is still active`,
 			);
+			return;
 		}
-	} catch (error) {
-		console.error(
-			"Error during scheduled support-case inactivity close task:",
-			error.message || error,
-		);
-	}
-});
+
+		running = true;
+		try {
+			await task();
+		} catch (error) {
+			console.error(
+				`[scheduler] ${jobName} failed:`,
+				error.message || error,
+			);
+		} finally {
+			running = false;
+		}
+	};
+};
+
+if (RUN_SERENE_SCHEDULERS) {
+	console.log("Serene scheduled jobs are ENABLED");
+
+	// Run once per hour. "*/59" incorrectly fires at minutes 0 and 59.
+	cron.schedule(
+		"0 * * * *",
+		withoutOverlap("Printify order sync", async () => {
+			console.log("Running scheduled task to fetch Printify orders");
+			await axios.get(`${API_BASE_URL}/api/get-printify-orders`, {
+				timeout: SCHEDULER_REQUEST_TIMEOUT_MS,
+			});
+			console.log("Orders Updated From Printify");
+		}),
+	);
+
+	cron.schedule(
+		"* * * * *",
+		withoutOverlap("support-case inactivity close", async () => {
+			const result = await closeInactiveSupportCases({ io });
+			if (result?.closedCount > 0) {
+				console.log(
+					`Closed ${result.closedCount} inactive support case(s) after ${Math.round(
+						result.idleMs / 60000,
+					)} minutes of inactivity`,
+				);
+			}
+		}),
+	);
+} else {
+	console.log("Serene scheduled jobs are DISABLED by RUN_SERENE_SCHEDULERS=false");
+}
 
 const port = process.env.PORT || 8101;
 
