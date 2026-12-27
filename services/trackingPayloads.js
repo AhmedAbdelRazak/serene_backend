@@ -177,12 +177,13 @@ async function sendGaPurchase(purchase, context, timestamp, settings, transport 
 			timestamp_micros: timestamp * 1000,
 			consent: {
 				ad_user_data: context.adsConsent ? "GRANTED" : "DENIED",
-				ad_personalization: context.adsConsent ? "GRANTED" : "DENIED",
+				ad_personalization: "DENIED",
 			},
 			events: [{ name: "purchase", params: {
 				transaction_id: purchase.transactionId,
 				currency: purchase.currency,
-				value: purchase.value,
+				value: purchase.analyticsValue ?? purchase.value,
+				...(purchase.shipping != null && { shipping: purchase.shipping }),
 				items: purchase.items,
 				...(context.gaSessionId && { session_id: context.gaSessionId, engagement_time_msec: 1 }),
 			} }],

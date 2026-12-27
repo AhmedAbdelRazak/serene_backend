@@ -1721,8 +1721,8 @@ exports.listOfAggregatedForPagination = async (req, res) => {
 		status = "all",
 	} = req.params;
 
-	const pageNum = parseInt(page, 10) || 1;
-	const recordsNum = parseInt(records, 10) || 50;
+	const pageNum = Math.max(1, parseInt(page, 10) || 1);
+	const recordsNum = Math.max(1, Math.min(100, parseInt(records, 10) || 50));
 	const filters = {};
 
 	// Validate and add date filters
@@ -1731,7 +1731,7 @@ exports.listOfAggregatedForPagination = async (req, res) => {
 	if (startDate && endDate && isValidDate(startDate) && isValidDate(endDate)) {
 		filters.createdAt = {
 			$gte: new Date(`${startDate}T00:00:00+00:00`),
-			$lte: new Date(`${endDate}T23:59:59+00:00`),
+			$lte: new Date(`${endDate}T23:59:59.999+00:00`),
 		};
 	}
 
@@ -1750,12 +1750,19 @@ exports.listOfAggregatedForPagination = async (req, res) => {
 		// 1) Match stage
 		const matchStage = { $match: filters };
 
-		// 2) Count total records
-		const countStage = { $count: "count" };
+		// Calculate the cards over the entire filtered set, before pagination.
+		const totalsStage = {
+			$group: {
+				_id: null,
+				count: { $sum: 1 },
+				quantity: { $sum: "$totalOrderQty" },
+				amount: { $sum: { $ifNull: ["$totalAmountAfterDiscount", "$totalAmount"] } },
+			},
+		};
 
 		// 3) Build the "ordersStage"
 		const ordersStage = [
-			{ $sort: { createdAt: -1 } },
+			{ $sort: { createdAt: -1, _id: -1 } },
 			{ $skip: (pageNum - 1) * recordsNum },
 			{ $limit: recordsNum },
 
@@ -1764,7 +1771,7 @@ exports.listOfAggregatedForPagination = async (req, res) => {
 				$addFields: {
 					productsNoVariable: {
 						$map: {
-							input: "$productsNoVariable",
+							input: { $ifNull: ["$productsNoVariable", []] },
 							as: "item",
 							in: {
 								$mergeObjects: [
@@ -1772,7 +1779,9 @@ exports.listOfAggregatedForPagination = async (req, res) => {
 									"$$item",
 									// Add a new field "productIdObj" by converting the string to ObjectId
 									{
-										productIdObj: { $toObjectId: "$$item.productId" },
+										productIdObj: {
+											$convert: { input: "$$item.productId", to: "objectId", onError: null, onNull: null },
+										},
 									},
 								],
 							},
@@ -1848,7 +1857,7 @@ exports.listOfAggregatedForPagination = async (req, res) => {
 			},
 
 			// --- STEP D: Remove temp array so it doesn’t clutter final output ---
-			{ $unset: "noVarProducts" },
+			{ $unset: ["noVarProducts", "productsNoVariable.productIdObj", "tracking", "paymentDetails.client_secret"] },
 		];
 
 		// 4) Combine into a facet so we get totalRecords & orders together
@@ -1856,13 +1865,15 @@ exports.listOfAggregatedForPagination = async (req, res) => {
 			matchStage,
 			{
 				$facet: {
-					totalRecords: [countStage],
+					totals: [totalsStage],
 					orders: ordersStage,
 				},
 			},
 			{
 				$project: {
-					totalRecords: { $arrayElemAt: ["$totalRecords.count", 0] },
+					totalRecords: { $arrayElemAt: ["$totals.count", 0] },
+					totalQuantity: { $arrayElemAt: ["$totals.quantity", 0] },
+					totalAmount: { $arrayElemAt: ["$totals.amount", 0] },
 					orders: 1,
 				},
 			},
@@ -1879,6 +1890,8 @@ exports.listOfAggregatedForPagination = async (req, res) => {
 			page: pageNum,
 			records: recordsNum,
 			totalRecords,
+			totalQuantity: result[0]?.totalQuantity ?? 0,
+			totalAmount: result[0]?.totalAmount ?? 0,
 			totalPages: Math.ceil(totalRecords / recordsNum),
 			orders,
 		});
@@ -2097,9 +2110,6 @@ exports.updateSingleOrder = async (req, res) => {
 			sendEmail, // newly added to decide whether to send email
 		} = req.body;
 
-		console.log(req.body, "req.body");
-		console.log(updateType, "updateType");
-
 		const currentOrder = await Order.findById(orderId);
 		if (!currentOrder) {
 			return res.status(404).json({ message: "Order not found." });
@@ -2273,18 +2283,7 @@ exports.updateSingleOrder = async (req, res) => {
 				updateStatusMessage = "Exchanged product";
 				break;
 
-			case "cancel":
-				await updateStockCancelled(currentOrder);
-				updatedOrder = await Order.findByIdAndUpdate(orderId, order, {
-					new: true,
-					runValidators: true,
-					$set: { updateStatus: "Cancelled order" },
-				});
-				updateStatusMessage = "Cancelled order";
-				break;
-
 			case "trackingNumber":
-				console.log("Updating tracking number:", trackingNumber);
 				updatedOrder = await Order.findByIdAndUpdate(
 					orderId,
 					{
@@ -2297,21 +2296,42 @@ exports.updateSingleOrder = async (req, res) => {
 						.status(500)
 						.json({ message: "Failed to update tracking number" });
 				}
-				console.log("Updated Order:", updatedOrder);
 				updateStatusMessage = "Updated tracking number";
 				break;
 
-			case "status":
-				if (status.toLowerCase() === "cancelled") {
-					await updateStockCancelled(currentOrder);
+			case "cancel":
+			case "status": {
+				const nextStatus = updateType === "cancel" ? "Cancelled" : status?.trim();
+				if (!nextStatus) {
+					return res.status(400).json({ message: "Select an order status." });
 				}
-				updatedOrder = await Order.findByIdAndUpdate(
-					orderId,
-					{ $set: { status, updateStatus: "Updated status" } },
+				const cancelling = nextStatus.toLowerCase() === "cancelled";
+				if (cancelling && currentOrder.status?.toLowerCase() === "cancelled") {
+					return res.json(currentOrder);
+				}
+				// Claim this transition before restoring stock. Concurrent submissions
+				// must never add the same cancelled order's inventory twice.
+				updateStatusMessage = cancelling ? "Cancelled order" : "Updated status";
+				updatedOrder = await Order.findOneAndUpdate(
+					{ _id: orderId, status: currentOrder.status },
+					{ $set: { status: cancelling ? "Cancelled" : nextStatus, updateStatus: updateStatusMessage } },
 					{ new: true }
 				);
-				updateStatusMessage = "Updated status";
+				if (!updatedOrder) {
+					return res.status(409).json({ message: "Order status changed. Refresh the order." });
+				}
+				if (cancelling) {
+					try {
+						await updateStockCancelled(currentOrder);
+					} catch {
+						return res.status(500).json({
+							code: "CANCELLED_CHECK_STOCK",
+							message: "Order cancelled. Check inventory manually before relisting.",
+						});
+					}
+				}
 				break;
+			}
 
 			case "customerDetails":
 				updatedOrder = await Order.findByIdAndUpdate(
@@ -2353,15 +2373,12 @@ exports.updateSingleOrder = async (req, res) => {
 			return res.status(500).json({ message: "Failed to update order" });
 		}
 
-		// Recalculate order totals
-		const { totalOrderQty, totalAmount, totalAmountAfterDiscount } =
-			calculateOrderTotals(updatedOrder);
-		updatedOrder.totalOrderQty = totalOrderQty;
-		updatedOrder.totalAmount = totalAmount;
-		updatedOrder.totalAmountAfterDiscount = totalAmountAfterDiscount;
-		updatedOrder.updateStatus = updateStatusMessage;
-
-		await updatedOrder.save();
+		// Shipping, status and expense edits must preserve the amount actually paid.
+		if (["remove", "addUnits", "addProduct", "exchange"].includes(updateType)) {
+			Object.assign(updatedOrder, calculateOrderTotals(updatedOrder));
+			updatedOrder.updateStatus = updateStatusMessage;
+			await updatedOrder.save();
+		}
 
 		// === Email Notification Logic ===
 		// Only send the email if:
@@ -2454,7 +2471,6 @@ exports.updateSingleOrder = async (req, res) => {
 						subject: subjectLine,
 						html: htmlContent,
 					});
-					console.log("Order update email sent to customer:", customerEmail);
 				} else {
 					console.log(
 						"No customer email found, skipping customer update email."
@@ -2468,9 +2484,9 @@ exports.updateSingleOrder = async (req, res) => {
 					subject: subjectLine,
 					html: htmlContent,
 				});
-				console.log("Order update email sent to admins:", adminEmails);
 			} catch (emailError) {
-				console.error("Error sending order update emails:", emailError);
+				console.error("Could not send order update email:", emailError.code);
+				res.set("X-Order-Notification", "failed");
 			}
 		} else {
 			console.log(
@@ -2497,7 +2513,7 @@ exports.orderSearch = async (req, res) => {
 		}
 
 		// Case‑insensitive regex
-		const regex = new RegExp(query, "i");
+		const regex = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
 
 		/* 
 		 |------------------------------------------------------------
@@ -2546,7 +2562,9 @@ exports.orderSearch = async (req, res) => {
 			{ "paymentDetails.payment_source.card.expiry": regex },
 		];
 
-		const orders = await Order.find({ $or: searchConditions });
+		const orders = await Order.find({ $or: searchConditions })
+			.select("-paymentDetails.client_secret")
+			.sort({ createdAt: -1, _id: -1 });
 
 		if (!orders.length) {
 			return res

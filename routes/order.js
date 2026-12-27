@@ -87,6 +87,7 @@ router.get(
 router.put(
 	"/single-order/:orderId/:userId",
 	requireSignin,
+	isAuth,
 	isSeller,
 	updateSingleOrder
 );

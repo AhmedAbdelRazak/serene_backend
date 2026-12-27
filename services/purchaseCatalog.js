@@ -76,4 +76,16 @@ function getCatalogItemId(item, product) {
 	return buildScopedFeedIdentifier(id, toFeedToken(SubSKU) || toFeedToken(PK) || index + 1);
 }
 
-module.exports = { buildScopedFeedIdentifier, getCatalogItemId };
+function getCatalogPrice(item, product) {
+	if (!product) return null;
+	if (product.isPrintifyProduct && product.printifyProductDetails?.POD === true) {
+		const price = Number(catalogVariant(item, product)?.price);
+		return Number.isInteger(price) && price > 0 ? price / 100 : null;
+	}
+	const attributes = Array.isArray(product.productAttributes) ? product.productAttributes : [];
+	const selected = attributes.length ? attributes[catalogAttribute(item, attributes)] : product;
+	const price = Number(selected?.priceAfterDiscount) > 0 ? selected.priceAfterDiscount : selected?.price;
+	return Number(price) > 0 ? Number(price) : null;
+}
+
+module.exports = { buildScopedFeedIdentifier, getCatalogItemId, getCatalogPrice };

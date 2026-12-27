@@ -42,6 +42,7 @@ const {
 const { Order } = require("../models/order");
 const { trackConfirmedPurchase } = require("../services/purchaseTracking");
 const { getRequestTrackingContext } = require("../services/trackingPayloads");
+const { validCheckoutShipping } = require("../services/checkoutPickup");
 
 /* ───────────────────────── 3. Validation schema ─────────────────────────── */
 const orderSchema = Joi.object({
@@ -64,7 +65,7 @@ const orderSchema = Joi.object({
 
 	chosenShippingOption: Joi.object({
 		carrierName: Joi.string().required(),
-		shippingPrice: Joi.number().positive().required(),
+		shippingPrice: Joi.number().min(0).required(),
 	})
 		.unknown(true)
 		.required(),
@@ -171,6 +172,9 @@ exports.createOrder = async (req, res) => {
 			abortEarly: false,
 		});
 		if (error) return res.status(400).json({ error: error.details });
+		if (!(await validCheckoutShipping(orderData))) {
+			return res.status(400).json({ error: "Please return to shipping and select an available delivery or pickup option." });
+		}
 
 		const stockErr = await checkStockAvailability(orderData);
 		if (stockErr) return res.status(400).json({ error: stockErr });
@@ -227,6 +231,9 @@ exports.captureOrder = async (req, res) => {
 	const { paypalOrderId, orderData, cmid, provisionalInvoice } = req.body || {};
 	if (!paypalOrderId || !orderData) {
 		return res.status(400).json({ error: "Missing order data or orderId" });
+	}
+	if (!(await validCheckoutShipping(orderData))) {
+		return res.status(400).json({ error: "Please return to shipping and select an available delivery or pickup option." });
 	}
 
 	/* helper that actually calls PayPal */

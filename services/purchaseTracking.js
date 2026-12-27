@@ -1,5 +1,5 @@
 const Product = require("../models/product");
-const { getCatalogItemId } = require("./purchaseCatalog");
+const { getCatalogItemId, getCatalogPrice } = require("./purchaseCatalog");
 const {
 	buildMetaEvent, getGaSettings, getMetaSettings, normalizeAmount, normalizeTrackingContext,
 	sendGaPurchase, sendMetaEvent,
@@ -17,28 +17,73 @@ function reportTrackingFailure(stage) {
 }
 
 function catalogOrders(order) {
-	return [...(order.productsNoVariable || []), ...(order.chosenProductQtyWithVariables || [])].slice(0, 100);
+	return [...(order.productsNoVariable || []), ...(order.chosenProductQtyWithVariables || [])];
 }
 
-async function resolvePurchaseItems(order) {
+function cents(value) {
+	const amount = normalizeAmount(value);
+	return amount === null ? null : Math.round(amount * 100);
+}
+
+// Only split a USD checkout that reconciles to the provider's capture.
+// The current checkout applies its coupon to the whole order, including shipping.
+function checkoutBreakdown(order, purchase) {
 	const lines = catalogOrders(order);
+	if (purchase.currency !== "USD" || !lines.length || lines.length > 100) return null;
+	const shipping = cents(order.chosenShippingOption?.shippingPrice);
+	const captured = cents(purchase.value);
+	if (shipping === null || !captured) return null;
+	let subtotal = 0;
+	for (const line of lines) {
+		const price = cents(line?.price);
+		const quantity = Number(line?.ordered_quantity);
+		if (!price || !Number.isInteger(quantity) || quantity <= 0 || quantity > 10_000) return null;
+		subtotal += price * quantity;
+	}
+	const gross = subtotal + shipping;
+	if (gross !== cents(order.totalAmount) ||
+		captured !== cents(order.totalAmountAfterDiscount ?? order.totalAmount) || captured > gross) return null;
+	if (gross !== captured) {
+		const percent = Number(order.appliedCoupon?.discount);
+		if (!(percent > 0 && percent < 100) || Math.abs(gross * (1 - percent / 100) - captured) > 0.501) return null;
+	}
+	const paidShipping = Math.round(shipping * captured / gross);
+	const merchandise = captured - paidShipping;
+	let accumulated = 0;
+	let allocated = 0;
+	const prices = lines.map((line) => {
+		const quantity = Number(line.ordered_quantity);
+		accumulated += cents(line.price) * quantity;
+		const next = Math.round(merchandise * accumulated / subtotal);
+		const price = (next - allocated) / quantity / 100;
+		allocated = next;
+		return price;
+	});
+	return { analyticsValue: merchandise / 100, shipping: paidShipping / 100, prices };
+}
+
+async function resolvePurchaseItems(order, breakdown) {
+	const lines = catalogOrders(order).slice(0, 100);
 	const itemProductId = (item) => String(item?.productId || item?._id || "");
 	const ids = [...new Set(lines.map(itemProductId).filter((id) => OBJECT_ID.test(id)))];
 	if (!ids.length) return [];
 	const products = await Product.find({ _id: { $in: ids } })
-		.select("productName productAttributes isPrintifyProduct printifyProductDetails").maxTimeMS(650).lean();
+		.select("productName price priceAfterDiscount productAttributes isPrintifyProduct printifyProductDetails").maxTimeMS(650).lean();
 	const catalog = new Map(products.map((product) => [String(product._id), product]));
-	return lines.flatMap((line) => {
+	const canPrice = breakdown && lines.every((line) =>
+		cents(getCatalogPrice(line, catalog.get(itemProductId(line)))) === cents(line.price));
+	return lines.flatMap((line, index) => {
 		const product = catalog.get(itemProductId(line));
 		const id = getCatalogItemId(line, product);
 		const quantity = Number(line?.ordered_quantity);
 		if (!id || !Number.isInteger(quantity) || quantity <= 0 || quantity > 10_000) return [];
 		const name = typeof product.productName === "string" ? product.productName.slice(0, 120).trim() : "";
-		return [{ item_id: id, quantity, ...(name && { item_name: name }) }];
+		return [{ item_id: id, quantity, ...(name && { item_name: name }),
+			...(canPrice && { price: breakdown.prices[index] }) }];
 	});
 }
 
-async function resolvePurchaseItemsWithinDeadline(order) {
+async function resolvePurchaseItemsWithinDeadline(order, breakdown) {
 	let timer;
 	try {
 		const deadline = new Promise((resolve) => {
@@ -47,7 +92,7 @@ async function resolvePurchaseItemsWithinDeadline(order) {
 				resolve([]);
 			}, CATALOG_RESPONSE_BUDGET);
 		});
-		return await Promise.race([resolvePurchaseItems(order), deadline]);
+		return await Promise.race([resolvePurchaseItems(order, breakdown), deadline]);
 	} catch {
 		reportTrackingFailure("catalog lookup");
 		return [];
@@ -101,7 +146,7 @@ async function dispatchPurchase(purchase, context, customer, timestamp) {
 		}, { customer, now: timestamp, purchase: true });
 		if (event) tasks.push(dispatchOnce("meta", purchase.eventId, () => sendMetaEvent(event, metaSettings)));
 	}
-	if (gaSettings && context.analyticsConsent && context.gaClientId && purchase.items.length) {
+	if (gaSettings && purchase.ga4Server) {
 		tasks.push(dispatchOnce("ga4", purchase.eventId, () => sendGaPurchase(purchase, context, timestamp, gaSettings)));
 	}
 	const results = await Promise.allSettled(tasks);
@@ -117,7 +162,16 @@ async function trackConfirmedPurchase(order, payment, tracking = order?.tracking
 		const now = Date.now();
 		const timestamp = payment.timestamp || now;
 		if (!Number.isSafeInteger(timestamp) || timestamp < now - MAX_AGE || timestamp > now + 300_000) return null;
-		purchase.items = await resolvePurchaseItemsWithinDeadline(order);
+		const breakdown = payment.provider === "paypal" ? checkoutBreakdown(order, purchase) : null;
+		if (breakdown) {
+			purchase.analyticsValue = breakdown.analyticsValue;
+			purchase.shipping = breakdown.shipping;
+		}
+		purchase.items = await resolvePurchaseItemsWithinDeadline(order, breakdown);
+		// Choose one GA4 sender before returning the browser's purchase payload.
+		if (context.analyticsConsent && context.gaClientId && purchase.items.length && getGaSettings()) {
+			purchase.ga4Server = true;
+		}
 		void dispatchPurchase(purchase, context, order.customerDetails, timestamp).catch(() => reportTrackingFailure("dispatch"));
 		return purchase;
 	} catch {
@@ -126,4 +180,4 @@ async function trackConfirmedPurchase(order, payment, tracking = order?.tracking
 	}
 }
 
-module.exports = { buildConfirmedPurchase, trackConfirmedPurchase };
+module.exports = { buildConfirmedPurchase, checkoutBreakdown, trackConfirmedPurchase };
